@@ -1,4 +1,4 @@
-# AutoDeclineInvite (Ball Gate Addon)
+﻿# AutoDeclineInvite (Ball Gate Addon)
 
 An all-in-one quality-of-life addon for the `_forever_` private server, written as a single Lua file.
 
@@ -42,6 +42,12 @@ An all-in-one quality-of-life addon for the `_forever_` private server, written 
 2. Restart the game or `/reload`
 3. Right-click the minimap icon to open settings
 
+
+## Ready-to-install build
+
+Every release is committed with a packaged zip:
+
+- `dist/AutoDeclineInvite.zip` — extract it into `Interface/AddOns/` and you are done.
 ## Files
 
 | File | Description |
@@ -88,3 +94,4 @@ When adding features, attach state to existing tables (`Tracking.*`, `AlertDiag.
 ## Credits
 
 The range-bar measurement and estimation logic (`C_Item.IsItemInRange` / `C_Spell.IsSpellInRange` / `CheckInteractDistance` + position fitting + pixel easing) is ported from **CyberMW** by its author.
+
