@@ -4,7 +4,7 @@
 ## Notes: 自动拒绝/自动进组、升级与拾取通报、BUFF 分配、采集提醒。
 ## Notes-zhCN: 自动拒绝/自动进组、升级与拾取通报、BUFF 分配、采集提醒。
 ## Author: eddy
-## Version: 1.121.5
+## Version: 1.121.6
 ## SavedVariables: AutoDeclineInviteDB
 ## IconTexture: Interface\\AddOns\\AutoDeclineInvite\\Media\\icon.tga
 ## X-Category: Group

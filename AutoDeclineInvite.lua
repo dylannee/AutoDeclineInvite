@@ -10,7 +10,7 @@ local PREFIX = "|cff33ff99[球门插件]|r "
 local ICON_TEXTURE = "Interface\\AddOns\\AutoDeclineInvite\\Media\\icon.tga"
 -- 系统金圈的圆心比按钮中心略偏右下，这两像素用来把图标挪到圈中间
 local ICON_OFFSET_X, ICON_OFFSET_Y = 1, -2
-local ADDON_VERSION = "1.121.5"
+local ADDON_VERSION = "1.121.6"
 
 -- 兼容层：这个客户端可能没有全局 GetItemInfo / IsInGuild
 local function GetItemInfoSafe(...)
@@ -3561,7 +3561,7 @@ function RaptorDance.Ensure()
     f.swingBorder, f.swingBg, f.swingFill = swingBorder, swingBg, swingFill
 
     local hint = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    hint:SetPoint("TOP", f, "BOTTOM", 0, -2)
+    hint:SetPoint("LEFT", swingBg, "RIGHT", 8, 0)
     hint:SetText("")
     f.hintText = hint
 
