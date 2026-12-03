@@ -10,7 +10,7 @@ local PREFIX = "|cff33ff99[球门插件]|r "
 local ICON_TEXTURE = "Interface\\AddOns\\AutoDeclineInvite\\Media\\icon.tga"
 -- 系统金圈的圆心比按钮中心略偏右下，这两像素用来把图标挪到圈中间
 local ICON_OFFSET_X, ICON_OFFSET_Y = 1, -2
-local ADDON_VERSION = "1.120.5"
+local ADDON_VERSION = "1.121.2"
 
 -- 兼容层：这个客户端可能没有全局 GetItemInfo / IsInGuild
 local function GetItemInfoSafe(...)
@@ -3072,126 +3072,88 @@ end
 -- 兜底轮询：某些客户端 UNIT_AURA / PET_UI_UPDATE 不可靠，1 秒复核一次
 
 ---------------------------------------------------------------------------
--- 猛禽舞监测：目标距离条 + 近战平砍进度条（只读数，不动镜头）
--- 距离区间：≤5 码黄（可近战） / 5~8 码红（空隙，两种都打不到） / ≥8 码蓝（可远程）
+-- 猛禽舞监测
+-- 距离条：整套照搬 CyberMW（DistanceDisplay.lua + Core.lua 的测距部分）
+--   区间测量（C_Item.IsItemInRange / C_Spell.IsSpellInRange / CheckInteractDistance）
+--   → 估测值 + 跨边界位置修正（最小二乘拟合目标坐标）
+--   → 像素缓动铺游标
+-- 另加：近战平砍进度条（原生 PLAYER_SWING）与「后退」提示
 ---------------------------------------------------------------------------
 local RaptorDance = {
-    MAX = 10,        -- 距离条量程（码）
-    NEAR = 5,        -- 近战区上限
-    MID = 8,         -- 远程区下限
-    lastSwing = 0,   -- 上次平砍时间
-    landAt = 0,      -- 上次平砍落地时间（用于「后退」提示）
+    lastSwing = 0,
+    landAt = 0,
 }
 
--- 地图坐标换算：每 0.01 归一化坐标是多少码（按地图缓存）
-function RaptorDance.MapScale(mapID)
-    local key = tostring(mapID)
-    local cache = DB and DB.raptorMapScale
-    if type(cache) ~= "table" then
-        cache = {}
-        if DB then DB.raptorMapScale = cache end
-    end
-    local c = cache[key]
-    if c then return c[1], c[2] end
-    if not (C_Map and type(C_Map.GetWorldPosFromMapPos) == "function"
-        and type(CreateVector2D) == "function") then return nil end
-    local function world(x, y)
-        local ok, _, p = pcall(C_Map.GetWorldPosFromMapPos, mapID, CreateVector2D(x, y))
-        if not ok or type(p) ~= "table" or not p.GetXY then return nil end
-        local wx, wy = p:GetXY()
-        if not wx or not wy then return nil end
-        return wx, wy
-    end
-    local ax, ay = world(0.50, 0.50)
-    local bx, by = world(0.55, 0.50)
-    local cx, cy = world(0.50, 0.55)
-    if not (ax and bx and cx and ay and by and cy) then return nil end
-    local sx = math.sqrt((bx - ax) ^ 2 + (by - ay) ^ 2) / 0.05
-    local sy = math.sqrt((cx - ax) ^ 2 + (cy - ay) ^ 2) / 0.05
-    if sx <= 0 or sy <= 0 then return nil end
-    cache[key] = { sx, sy }
-    return sx, sy
+-- ── CyberMW 常量 ──
+RaptorDance.MAX_DISTANCE = 40
+RaptorDance.BAR_HEIGHT = 220
+RaptorDance.RUN_SPEED = 7
+RaptorDance.COLORS = {
+    melee = { 0.92, 0.74, 0.28 },
+    dead = { 0.88, 0.34, 0.36 },
+    near = { 0.29, 0.59, 0.86 },
+    ranged = { 0.29, 0.70, 0.49 },
+}
+
+-- ── CyberMW 的物品射程表（Core.lua） ──
+RaptorDance.HARM_RANGE_ITEMS = {
+    [5] = { 8149, 15826, 16308, 17117 },
+    [10] = { 9606, 9618, 9619, 9620 },
+    [15] = { 4559 },
+    [20] = { 1191, 2012, 4388, 10645 },
+    [25] = { 13289 },
+    [30] = { 835, 1404, 1434, 1444 },
+    [35] = { 1258, 1399, 1402, 8688 },
+    [40] = { 4945, 8348, 191414, 208773 },
+}
+RaptorDance.MELEE_IDS = { 2974, 1495 }
+RaptorDance.RANGED_IDS = { 75, 3044, 1978 }
+
+function RaptorDance.IsSecret(v)
+    return type(issecretvalue) == "function" and issecretvalue(v)
 end
 
--- 兜底距离：玩家与目标的当前地图坐标差换算成码
-function RaptorDance.MapDistance()
-    local mapID
-    if C_Map and type(C_Map.GetBestMapForUnit) == "function" then
-        local okM, id = pcall(C_Map.GetBestMapForUnit, "player")
-        if okM then mapID = id end
-    end
-    local function pos(unit)
-        -- C_Map.GetPlayerMapPosition(mapID, unit)
-        if mapID and C_Map and type(C_Map.GetPlayerMapPosition) == "function" then
-            local ok, a, b = pcall(C_Map.GetPlayerMapPosition, mapID, unit)
-            if ok then
-                local x, y
-                if type(a) == "table" and a.GetXY then
-                    x, y = a:GetXY()
-                elseif type(a) == "number" then
-                    x, y = a, b
+-- ── CyberMW: ResolveSpells ──
+function RaptorDance.ResolveSpells()
+    if RaptorDance.meleeNames then return end
+    local melee, ranged = {}, {}
+    local function add(ids, names)
+        for _, id in ipairs(ids) do
+            local name
+            if C_Spell and C_Spell.GetSpellName then
+                name = C_Spell.GetSpellName(id)
+            elseif C_Spell and C_Spell.GetSpellInfo then
+                local info = C_Spell.GetSpellInfo(id)
+                name = info and info.name
+            end
+            if name then
+                local learned = true
+                if C_SpellBook and C_SpellBook.FindSpellBookSlotForSpell then
+                    local slot = C_SpellBook.FindSpellBookSlotForSpell(name)
+                    learned = slot ~= nil
                 end
-                if x and y and not (x == 0 and y == 0) then return x, y end
+                if learned then names[#names + 1] = name end
             end
         end
-        -- 老接口 GetPlayerMapPosition(unit)
-        if type(GetPlayerMapPosition) == "function" then
-            local ok, a, b = pcall(GetPlayerMapPosition, unit)
-            if ok then
-                local x, y
-                if type(a) == "table" and a.GetXY then
-                    x, y = a:GetXY()
-                elseif type(a) == "number" then
-                    x, y = a, b
-                end
-                if x and y and not (x == 0 and y == 0) then return x, y end
-            end
-        end
-        -- UnitPosition(unit)（新接口，返回 x, y, z, mapID）
-        if type(UnitPosition) == "function" then
-            local ok, x, y = pcall(UnitPosition, unit)
-            if ok and tonumber(x) and tonumber(y) and not (x == 0 and y == 0) then
-                return tonumber(x), tonumber(y)
-            end
-        end
-        return nil
     end
-    if not mapID then return nil end
-    local px, py = pos("player")
-    local tx, ty = pos("target")
-    if not (px and tx) then return nil end
-    local sx, sy = RaptorDance.MapScale(mapID)
-    if not (sx and sy) then return nil end
-    local dx = (tx - px) * sx
-    local dy = (ty - py) * sy
-    return math.sqrt(dx * dx + dy * dy)
+    add(RaptorDance.MELEE_IDS, melee)
+    add(RaptorDance.RANGED_IDS, ranged)
+    RaptorDance.meleeNames, RaptorDance.rangedNames = melee, ranged
 end
 
-function RaptorDance.RawUDS(unit)
-    if type(UnitDistanceSquared) ~= "function" then return nil end
-    -- 关键：这个接口返回 (平方距离, checked)，只有 checked 为真时数值才可信
-    local ok, sq, checked = pcall(UnitDistanceSquared, unit)
-    if not ok then return nil end
-    if type(issecretvalue) == "function" and (issecretvalue(sq) or issecretvalue(checked)) then
-        return nil
-    end
-    if checked ~= true and checked ~= 1 then return nil end
-    sq = tonumber(sq)
-    if not sq or sq ~= sq or sq < 0 or sq == math.huge then return nil end
-    return sq
+-- ── CyberMW: 物品射程判定 ──
+function RaptorDance.ItemRangeFn()
+    if C_Item and type(C_Item.IsItemInRange) == "function" then return C_Item.IsItemInRange end
+    return nil
 end
 
--- 物品射程测距（CyberMW 同款）：IsItemInRange 对 5/10/40 码物品逐个测
-RaptorDance.ITEM_5 = { 8149, 15826, 16308, 17117 }
-RaptorDance.ITEM_10 = { 9606, 9618, 9619, 9620 }
-RaptorDance.ITEM_40 = { 4945, 8348 }
-
-function RaptorDance.ItemInRange(ids)
-    if not (C_Item and type(C_Item.IsItemInRange) == "function") then return nil end
+function RaptorDance.FirstItemRangeResult(ids)
+    local fn = RaptorDance.ItemRangeFn()
+    if not fn then return nil end
     local answered = false
-    for _, id in ipairs(ids) do
-        local ok, v = pcall(C_Item.IsItemInRange, id, "target")
-        if ok and not (type(issecretvalue) == "function" and issecretvalue(v)) then
+    for _, id in ipairs(ids or RaptorDance.HARM_RANGE_ITEMS[5]) do
+        local ok, v = pcall(fn, id, "target")
+        if ok and not RaptorDance.IsSecret(v) then
             if v == true or v == 1 then return true end
             if v == false or v == 0 then answered = true end
         end
@@ -3200,173 +3162,114 @@ function RaptorDance.ItemInRange(ids)
     return nil
 end
 
--- 返回当前距离区间 lo, hi（码）；拿不到返回 nil
-function RaptorDance.Bracket()
-    -- 原生挥砍距离检查（最可靠）：目标在近战挥砍范围内
-    if C_SwingTimer and type(C_SwingTimer.IsTargetWithinSwingRange) == "function"
-        and Enum and Enum.PlayerSwingType then
-        local ok, v = pcall(C_SwingTimer.IsTargetWithinSwingRange, Enum.PlayerSwingType.MainHand)
-        if ok and v ~= nil and not (type(issecretvalue) == "function" and issecretvalue(v)) then
-            if v == true then return 0, 5 end
+-- ── CyberMW: 技能射程判定 ──
+function RaptorDance.AnyRangeResult(names)
+    if not (C_Spell and type(C_Spell.IsSpellInRange) == "function") then return nil end
+    local answered = false
+    for _, name in ipairs(names or {}) do
+        local ok, v = pcall(C_Spell.IsSpellInRange, name, "target")
+        if ok and not RaptorDance.IsSecret(v) then
+            if v == true or v == 1 then return true end
+            if v == false or v == 0 then answered = true end
         end
     end
-    local within5 = RaptorDance.ItemInRange(RaptorDance.ITEM_5)
-    if within5 == true then return 0, 5 end
-    if within5 == false then
-        local within10 = RaptorDance.ItemInRange(RaptorDance.ITEM_10)
-        if within10 == true then
-            local within8
-            if type(CheckInteractDistance) == "function" then
-                local ok, v = pcall(CheckInteractDistance, "target", 3)
-                if ok and not (type(issecretvalue) == "function" and issecretvalue(v)) then
-                    within8 = (v == true or v == 1)
-                end
-            end
-            if within8 == true then return 5, 8 end
-            return 8, 10
-        end
-        if within10 == false then
-            local within40 = RaptorDance.ItemInRange(RaptorDance.ITEM_40)
-            if within40 == true then return 10, 40 end
-            if within40 == false then return 40, 40 end
+    if answered then return false end
+    return nil
+end
+
+function RaptorDance.FirstRangeResult(names)
+    if not (C_Spell and type(C_Spell.IsSpellInRange) == "function") then return nil end
+    for _, name in ipairs(names or {}) do
+        local ok, v = pcall(C_Spell.IsSpellInRange, name, "target")
+        if ok and not RaptorDance.IsSecret(v) then
+            if v == true or v == 1 then return true end
+            if v == false or v == 0 then return false end
         end
     end
     return nil
 end
 
--- 无距离数值时的兜底：用技能射程判定当前在哪个区
--- 近战技能 5 码 → 能打=黄区；远程技能（最小 8 码）→ 能打=蓝区；都打不到=红区
-function RaptorDance.RangeZone()
-    if type(IsSpellInRange) ~= "function" then return nil end
-    local melee, ranged
-    for _, n in ipairs({ "猛禽一击", "Raptor Strike" }) do
-        local ok, r = pcall(IsSpellInRange, n, "target")
-        if ok and tonumber(r) then melee = (tonumber(r) == 1) break end
+-- ── CyberMW: ReadRangeMeasurement（敌对目标分支） ──
+function RaptorDance.ReadRangeMeasurement()
+    if type(UnitExists) ~= "function" then return "UNKNOWN", nil, nil end
+    local okE, exists = pcall(UnitExists, "target")
+    if not okE or RaptorDance.IsSecret(exists) or not exists then return "UNKNOWN", nil, nil end
+
+    RaptorDance.ResolveSpells()
+
+    local withinDisplayRange = RaptorDance.FirstItemRangeResult(RaptorDance.HARM_RANGE_ITEMS[40])
+    if withinDisplayRange == false then return "OTHER", 40, 40 end
+
+    local melee = RaptorDance.AnyRangeResult(RaptorDance.meleeNames)
+    if melee == nil then melee = RaptorDance.FirstItemRangeResult() end
+    if melee == true then return "MELEE", 0, 5 end
+
+    local ranged = RaptorDance.FirstRangeResult(RaptorDance.rangedNames)
+    if ranged == true then
+        local near = RaptorDance.FirstItemRangeResult(RaptorDance.HARM_RANGE_ITEMS[10])
+        if near == true then return "RANGED", 8, 10 end
+        if near == false then return "RANGED", 10, 40 end
+        return "RANGED", 8, 40
     end
-    for _, n in ipairs({ "自动射击", "Auto Shot", "猎人印记", "Hunter's Mark" }) do
-        local ok, r = pcall(IsSpellInRange, n, "target")
-        if ok and tonumber(r) then ranged = (tonumber(r) == 1) break end
+    if melee == false and ranged == false then
+        local near = RaptorDance.FirstItemRangeResult(RaptorDance.HARM_RANGE_ITEMS[10])
+        if near == true then return "OTHER", 5, 8 end
+        if near == false then return "OTHER", 35, 40 end
+        return "OTHER", nil, nil
     end
-    if melee then return "near" end
-    if ranged then return "far" end
-    if melee == false then return "mid" end
-    return nil
+    return "UNKNOWN", nil, nil
 end
 
--- 距离查询比较贵（要试多个接口），0.1 秒最多查一次；渲染每帧用缓存值
-function RaptorDance.CachedDistance()
-    local now = GetTime()
-    if RaptorDance.distCacheAt and (now - RaptorDance.distCacheAt) < 0.03 then
-        return RaptorDance.distCache
-    end
-    RaptorDance.distCacheAt = now
-    RaptorDance.distCache = RaptorDance.Distance()
-    return RaptorDance.distCache
-end
-
-function RaptorDance.CachedBracket()
-    local now = GetTime()
-    if RaptorDance.brCacheAt and (now - RaptorDance.brCacheAt) < 0.03 then
-        return RaptorDance.brLo, RaptorDance.brHi
-    end
-    RaptorDance.brCacheAt = now
-    local lo, hi = RaptorDance.Bracket()
-    local plo, phi = RaptorDance.brLo, RaptorDance.brHi
-    -- 去抖：接口这次没答复（nil），或区间跳得离谱（位置没变却从近战跳到 10 码外），
-    -- 就先沿用上一次的区间，避免数字/游标乱跳
-    if not lo or not hi then
-        if plo and phi then return plo, phi end
-        return nil
-    end
-    if plo and phi then
-        local jump = math.abs(lo - plo) + math.abs(hi - phi)
-        if jump > 6 and (now - (RaptorDance.brGoodAt or 0)) < 0.4 then
-            return plo, phi
-        end
-    end
-    RaptorDance.brLo, RaptorDance.brHi = lo, hi
-    RaptorDance.brGoodAt = now
-    return lo, hi
-end
-
--- 真实距离：玩家与目标各自的 UnitPosition 世界坐标差（DBM 就是这么算的，单位=码）
-function RaptorDance.WorldDistance()
-    if type(UnitPosition) ~= "function" then return nil end
-    local okP, px, py, _, pMap = pcall(UnitPosition, "player")
-    if not okP or type(px) ~= "number" or type(py) ~= "number" then return nil end
-    if type(issecretvalue) == "function" and (issecretvalue(px) or issecretvalue(py)) then return nil end
-    if px == 0 and py == 0 then return nil end
-    local okT, tx, ty, _, tMap = pcall(UnitPosition, "target")
-    if not okT or type(tx) ~= "number" or type(ty) ~= "number" then return nil end
-    if type(issecretvalue) == "function" and (issecretvalue(tx) or issecretvalue(ty)) then return nil end
-    if tx == 0 and ty == 0 then return nil end
-    if pMap and tMap and pMap ~= tMap then return nil end
-    local dx, dy = tx - px, ty - py
-    return math.sqrt(dx * dx + dy * dy)
-end
-
-function RaptorDance.Distance()
-    -- ① UnitDistanceSquared（有的客户端一直返回 0，只有明显有效才采用）
-    local sq = RaptorDance.RawUDS("target")
-    if sq then return math.sqrt(sq) end
-    -- ② 世界坐标差（真实距离，精确到小数）
-    local world = RaptorDance.WorldDistance()
-    if world then return world end
-    -- ③ 地图坐标换算
-    return RaptorDance.MapDistance()
-end
-
--- 玩家是否在移动 + 移动速度（CyberMW 同款：IsPlayerMoving / GetUnitSpeed）
-function RaptorDance.IsSecret(v)
-    return type(issecretvalue) == "function" and issecretvalue(v)
-end
-
-function RaptorDance.MoveInfo()
-    local moving, speed = false, 0
+-- ── CyberMW: ReadPlayerMoving ──
+function RaptorDance.ReadPlayerMoving()
     if type(IsPlayerMoving) == "function" then
-        local ok, v = pcall(IsPlayerMoving)
-        if ok and not RaptorDance.IsSecret(v) and type(v) == "boolean" then moving = v end
+        local ok, moving = pcall(IsPlayerMoving)
+        if ok and not RaptorDance.IsSecret(moving) and type(moving) == "boolean" then
+            return moving
+        end
     end
     if type(GetUnitSpeed) == "function" then
-        local ok, v = pcall(GetUnitSpeed, "player")
-        -- 关键：本服 GetUnitSpeed 返回机密数字，必须先拦掉再比较，否则每帧报错
-        if ok and not RaptorDance.IsSecret(v) and type(v) == "number"
-            and v == v and v > 0 and v < math.huge then
-            speed = v
-            moving = true
+        local ok, speed = pcall(GetUnitSpeed, "player")
+        if ok and not RaptorDance.IsSecret(speed) and type(speed) == "number"
+            and speed == speed and speed >= 0 and speed < math.huge then
+            return speed > 0
         end
     end
-    return moving, speed
+    return nil
 end
 
--- ── 以下完全照 CyberMW DistanceDisplay.lua 的定位算法 ──
--- 玩家坐标（这接口对玩家有效；对 NPC 无效，所以只用玩家）
-function RaptorDance.ReadPlayerPos()
+-- ── CyberMW: ReadPlayerPosition ──
+function RaptorDance.ReadPlayerPosition()
     if type(UnitPosition) ~= "function" then return nil end
-    local ok, x, y = pcall(UnitPosition, "player")
-    if not ok or type(x) ~= "number" or type(y) ~= "number" then return nil end
-    if type(issecretvalue) == "function" and (issecretvalue(x) or issecretvalue(y)) then return nil end
-    if x == 0 and y == 0 then return nil end
+    local ok, y, x = pcall(UnitPosition, "player")
+    if not ok or y == nil or x == nil then return nil end
+    if RaptorDance.IsSecret(y) or RaptorDance.IsSecret(x) then return nil end
+    if type(x) ~= "number" or type(y) ~= "number" then return nil end
     return x, y
 end
 
-function RaptorDance.ResetFit()
-    RaptorDance.tx, RaptorDance.ty, RaptorDance.fixes = nil, nil, nil
+-- ── CyberMW: ReadTargetGUID ──
+function RaptorDance.ReadTargetGUID()
+    if type(UnitGUID) ~= "function" then return nil end
+    local ok, guid = pcall(UnitGUID, "target")
+    if not ok or RaptorDance.IsSecret(guid) then return nil end
+    return guid
 end
 
--- 最小二乘拟合目标坐标（CyberMW 的 FitTarget）
+-- ── CyberMW: FitTarget ──
 function RaptorDance.FitTarget()
     local fixes = RaptorDance.fixes
+    if not fixes or #fixes < 2 then return end
     local tx, ty = RaptorDance.tx, RaptorDance.ty
-    if not tx or not ty or not fixes or #fixes < 2 then return end
+    if not tx or not ty then return end
     for _ = 1, 6 do
         local a, b, c, gx, gy = 0.1, 0, 0.1, 0, 0
-        for _, f in ipairs(fixes) do
-            local dx, dy = tx - f.x, ty - f.y
+        for _, fix in ipairs(fixes) do
+            local dx, dy = tx - fix.x, ty - fix.y
             local len = math.sqrt(dx * dx + dy * dy)
             if len > 0.001 then
                 local ux, uy = dx / len, dy / len
-                local err = len - f.d
+                local err = len - fix.distance
                 a, b, c = a + ux * ux, b + ux * uy, c + uy * uy
                 gx, gy = gx + ux * err, gy + uy * err
             end
@@ -3379,141 +3282,153 @@ function RaptorDance.FitTarget()
     RaptorDance.tx, RaptorDance.ty = tx, ty
 end
 
--- 记录一次「跨过边界」时的位置修正（CyberMW 的 AddPositionFix）
-function RaptorDance.AddFix(x, y, distance, dir, vx, vy)
-    if not x or not y or not distance then return end
+-- ── CyberMW: AddPositionFix ──
+function RaptorDance.AddPositionFix(x, y, distance, crossingDirection, vx, vy)
     RaptorDance.fixes = RaptorDance.fixes or {}
-    RaptorDance.fixes[#RaptorDance.fixes + 1] = { x = x, y = y, d = distance }
+    RaptorDance.fixes[#RaptorDance.fixes + 1] = { x = x, y = y, distance = distance }
     while #RaptorDance.fixes > 6 do table.remove(RaptorDance.fixes, 1) end
     if not RaptorDance.tx and vx and vy then
-        local sp = math.sqrt(vx * vx + vy * vy)
-        if sp > 0.5 then
-            local sign = (dir or 1) > 0 and -1 or 1
-            RaptorDance.tx = x + sign * vx / sp * distance
-            RaptorDance.ty = y + sign * vy / sp * distance
+        local speed = math.sqrt(vx * vx + vy * vy)
+        if speed > 0.5 then
+            local sign = crossingDirection > 0 and -1 or 1
+            RaptorDance.tx = x + sign * vx / speed * distance
+            RaptorDance.ty = y + sign * vy / speed * distance
         end
     end
     RaptorDance.FitTarget()
 end
 
--- 完全照 CyberMW 的 UpdateDistanceDisplay(DistanceDisplay.lua)
-function RaptorDance.Estimate(now, lo, hi)
-    local dt = RaptorDance.estAt and (now - RaptorDance.estAt) or 0
+function RaptorDance.ResetPositionFit()
+    RaptorDance.playerX, RaptorDance.playerY = nil, nil
+    RaptorDance.tx, RaptorDance.ty, RaptorDance.fixes = nil, nil, nil
+end
+
+function RaptorDance.ResetEstimate()
+    RaptorDance.estimate, RaptorDance.targetPixel, RaptorDance.currentPixel = nil, nil, nil
+    RaptorDance.lastLo, RaptorDance.lastHi, RaptorDance.lastUpdate = nil, nil, nil
+    RaptorDance.direction, RaptorDance.wasMoving, RaptorDance.targetGUID = nil, nil, nil
+    RaptorDance.ResetPositionFit()
+end
+
+-- ── CyberMW: PixelForDistance ──
+function RaptorDance.PixelForDistance(distance)
+    local H = RaptorDance.BAR_HEIGHT
+    local yellowHeight = H / 3
+    local redHeight = H / 5
+    local blueHeight = H * 2 / 15
+    local greenHeight = H / 3
+    if distance <= 5 then
+        return distance / 5 * yellowHeight
+    elseif distance <= 8 then
+        return yellowHeight + (distance - 5) / 3 * redHeight
+    elseif distance <= 10 then
+        return yellowHeight + redHeight + (distance - 8) / 2 * blueHeight
+    end
+    return yellowHeight + redHeight + blueHeight
+        + (distance - 10) / (RaptorDance.MAX_DISTANCE - 10) * greenHeight
+end
+
+function RaptorDance.UpdateTargetPixel()
+    if not RaptorDance.estimate then return end
+    local H = RaptorDance.BAR_HEIGHT
+    local px = RaptorDance.PixelForDistance(RaptorDance.estimate)
+    RaptorDance.targetPixel = math.max(8, math.min(H - 8, px))
+end
+
+function RaptorDance.PlaceMarker(pixel)
+    local f = RaptorDance.frame
+    if not f or not f.marker or not f.bar then return end
+    f.marker:ClearAllPoints()
+    f.marker:SetPoint("CENTER", f.bar, "TOP", 0, -(pixel or 0))
+    f.markerShadow:ClearAllPoints()
+    f.markerShadow:SetPoint("CENTER", f.marker, "CENTER")
+end
+
+-- ── CyberMW: UpdateDistanceDisplay ──
+function RaptorDance.UpdateDisplay(lo, hi, now, moving, speed)
+    if not lo or not hi then
+        RaptorDance.ResetEstimate()
+        return
+    end
+
+    local guid = RaptorDance.ReadTargetGUID()
+    if guid ~= RaptorDance.targetGUID then
+        RaptorDance.targetGUID = guid
+        RaptorDance.estimate, RaptorDance.targetPixel, RaptorDance.currentPixel = nil, nil, nil
+        RaptorDance.lastLo, RaptorDance.lastHi, RaptorDance.lastUpdate = nil, nil, nil
+        RaptorDance.direction, RaptorDance.wasMoving = nil, nil
+        RaptorDance.ResetPositionFit()
+    end
+
+    local dt = RaptorDance.lastUpdate and (now - RaptorDance.lastUpdate) or 0
     if dt < 0 or dt > 0.25 then dt = 0 end
-    RaptorDance.estAt = now
+    RaptorDance.lastUpdate = now
 
-    local moving, speed = RaptorDance.MoveInfo()
-
-    -- 目标换人：清掉拟合结果
-    local guid = Safe.GUID("target")
-    if guid ~= RaptorDance.fitGUID then
-        RaptorDance.fitGUID = guid
-        RaptorDance.est = nil
-        RaptorDance.dir = nil
-        RaptorDance.ResetFit()
-    end
-
-    -- 玩家坐标与速度（CyberMW 的 ReadPlayerPosition）
-    local x, y = RaptorDance.ReadPlayerPos()
+    local x, y = RaptorDance.ReadPlayerPosition()
     local vx, vy
-    if x and RaptorDance.px and dt > 0 then
-        vx, vy = (x - RaptorDance.px) / dt, (y - RaptorDance.py) / dt
+    if x and RaptorDance.playerX and dt > 0 then
+        vx, vy = (x - RaptorDance.playerX) / dt, (y - RaptorDance.playerY) / dt
     end
-    RaptorDance.px, RaptorDance.py = x, y
-    if not x then RaptorDance.ResetFit() end
+    RaptorDance.playerX, RaptorDance.playerY = x, y
+    if not x then RaptorDance.tx, RaptorDance.ty, RaptorDance.fixes = nil, nil, nil end
 
-    local est = RaptorDance.est
     local changed = RaptorDance.lastLo ~= lo or RaptorDance.lastHi ~= hi
-    local crossedAt, crossingDir
+    local crossedAt, crossingDirection
     if changed and RaptorDance.lastLo and RaptorDance.lastHi then
         if lo >= RaptorDance.lastHi - 0.05 then
-            crossedAt, crossingDir = lo, 1
+            crossedAt, crossingDirection = lo, 1
         elseif hi <= RaptorDance.lastLo + 0.05 then
-            crossedAt, crossingDir = hi, -1
+            crossedAt, crossingDirection = hi, -1
         end
     end
-
-    -- 只在「刚开始移动」时根据当前所在边界翻转方向（CyberMW 原逻辑）
-    if moving and not RaptorDance.wasMoving and est then
-        if RaptorDance.dir == -1 and est <= lo + 0.15 then RaptorDance.dir = 1 end
-        if RaptorDance.dir == 1 and est >= hi - 0.15 then RaptorDance.dir = -1 end
+    if moving and not RaptorDance.wasMoving and RaptorDance.estimate then
+        if RaptorDance.direction == -1 and RaptorDance.estimate <= lo + 0.15 then
+            RaptorDance.direction = 1
+        end
+        if RaptorDance.direction == 1 and RaptorDance.estimate >= hi - 0.15 then
+            RaptorDance.direction = -1
+        end
     end
     RaptorDance.wasMoving = moving
 
-    if not est then
-        est = (lo + hi) / 2
+    if not RaptorDance.estimate then
+        RaptorDance.estimate = (lo + hi) / 2
     elseif changed then
         if RaptorDance.lastHi and lo >= RaptorDance.lastHi - 0.05 then
-            est, RaptorDance.dir = lo, 1
+            RaptorDance.estimate = lo
+            RaptorDance.direction = 1
         elseif RaptorDance.lastLo and hi <= RaptorDance.lastLo + 0.05 then
-            est, RaptorDance.dir = hi, -1
+            RaptorDance.estimate = hi
+            RaptorDance.direction = -1
         else
-            est = math.max(lo, math.min(hi, est))
+            RaptorDance.estimate = math.max(lo, math.min(hi, RaptorDance.estimate))
         end
     elseif moving and dt > 0 then
-        local rate = tonumber(speed) or 7
-        if rate > 0 and RaptorDance.dir then
-            est = est + RaptorDance.dir * rate * dt
+        local rate = tonumber(speed) or RaptorDance.RUN_SPEED
+        if rate > 0 and RaptorDance.direction then
+            RaptorDance.estimate = RaptorDance.estimate + RaptorDance.direction * rate * dt
         end
     end
 
-    -- 跨过边界：记录位置修正
-    if x and y and crossedAt and crossingDir and vx and vy then
+    if x and y and crossedAt and crossingDirection and vx and vy then
         if RaptorDance.tx
             and math.abs(math.sqrt((RaptorDance.tx - x) ^ 2 + (RaptorDance.ty - y) ^ 2) - crossedAt) > 1 then
-            RaptorDance.ResetFit()
+            RaptorDance.tx, RaptorDance.ty, RaptorDance.fixes = nil, nil, nil
         end
-        RaptorDance.AddFix(x, y, crossedAt, crossingDir, vx, vy)
+        RaptorDance.AddPositionFix(x, y, crossedAt, crossingDirection, vx, vy)
     end
-
-    -- 拟合出目标坐标后，直接用两点距离
     if x and y and RaptorDance.tx and RaptorDance.ty then
-        est = math.sqrt((RaptorDance.tx - x) ^ 2 + (RaptorDance.ty - y) ^ 2)
+        RaptorDance.estimate = math.sqrt((RaptorDance.tx - x) ^ 2 + (RaptorDance.ty - y) ^ 2)
     end
 
     RaptorDance.lastLo, RaptorDance.lastHi = lo, hi
-    est = math.max(lo, math.min(hi, est))
-    RaptorDance.est = est
-    return est
+    RaptorDance.estimate = math.max(lo, math.min(hi, RaptorDance.estimate))
+    RaptorDance.UpdateTargetPixel()
+    RaptorDance.currentPixel = RaptorDance.currentPixel or RaptorDance.targetPixel
+    RaptorDance.PlaceMarker(RaptorDance.currentPixel)
 end
 
--- 区块内的浮动位置：以该颜色区块的中间为基准，做轻微上下浮动
-function RaptorDance.ZoneMarkY(zone, H, now)
-    local hNear = H * 0.30
-    local hMid = H * 0.40
-    local hFar = H - hNear - hMid
-    local center, half
-    if zone == "near" then
-        center, half = hNear * 0.5, hNear * 0.5
-    elseif zone == "mid" then
-        center, half = hNear + hMid * 0.5, hMid * 0.5
-    elseif zone == "far" then
-        center, half = hNear + hMid + hFar * 0.5, hFar * 0.5
-    else
-        return nil
-    end
-    -- 只在中部 35% 范围内浮动，不会贴到区块边界
-    local amp = half * 0.35
-    local t = now or GetTime()
-    return center + math.sin(t * 1.6) * amp
-end
-
--- 距离在条上的纵向位置：三个区间按「黄 30% / 红 40% / 蓝 30%」固定占比显示
-function RaptorDance.ZoneY(d, H)
-    local hNear = H * 0.30
-    local hMid = H * 0.40
-    local hFar = H - hNear - hMid
-    local NEAR, MID = RaptorDance.NEAR, RaptorDance.MID
-    if d <= NEAR then
-        return (d / NEAR) * hNear
-    elseif d <= MID then
-        return hNear + ((d - NEAR) / (MID - NEAR)) * hMid
-    end
-    local t = math.min(1, (d - MID) / (RaptorDance.MAX - MID))
-    return hNear + hMid + t * hFar
-end
-
--- 前置条件：点出了「陆行鸟踢击」天赋（复用 CyberMW.Known 的检测，结果缓存）
+-- ── 前置条件 ──
 function RaptorDance.TalentOK()
     if RaptorDance.talentKnown ~= nil then return RaptorDance.talentKnown end
     local ok, known = pcall(CyberMW.Known)
@@ -3525,20 +3440,15 @@ function RaptorDance.TargetOK()
     if not (DB and DB.raptor) then return false end
     local _, cls = UnitClass("player")
     if cls ~= "HUNTER" then return false end
-    -- 前置：必须点出陆行鸟踢击
     if not RaptorDance.TalentOK() then return false end
-    -- 前置：只在战斗中显示
     if Safe.Check("UnitAffectingCombat", "player") ~= true then return false end
-    -- 只有明确证明无效才隐藏；值读不出来（secret/nil）时按「有目标」处理
     if Safe.Check("UnitExists", "target") == false then return false end
     if Safe.Check("UnitCanAttack", "player", "target") == false then return false end
     if Safe.Check("UnitIsDead", "target") == true then return false end
     return true
 end
 
--- 平砍落地（CLEU 里调用）
--- 原生挥砍事件：PLAYER_SWING(swingDuration, swingType)
--- 只认主手（Enum.PlayerSwingType.MainHand），远程抽射不参与近战平砍条
+-- ── 平砍（原生 PLAYER_SWING） ──
 function RaptorDance.OnSwing(dur, swingType)
     if RaptorDance.IsSecret(dur) then return end
     dur = tonumber(dur)
@@ -3551,31 +3461,29 @@ function RaptorDance.OnSwing(dur, swingType)
     local now = GetTime()
     RaptorDance.lastSwing = now
     RaptorDance.swingDur = dur
-    RaptorDance.swingLandAt = now + dur   -- 挥完的时刻，用于「后退」提示
-    RaptorDance.landAt = now + dur
+    RaptorDance.swingLandAt = now + dur
 end
+
+local hunterTicker = CreateFrame("Frame", nil, UIParent)
 
 function RaptorDance.Ensure()
     if RaptorDance.frame then return RaptorDance.frame end
-    local H = 200
-    -- 用 Button 而不是 Frame：RegisterForDrag / 拖动是 Button 原生支持的方法
+    local H = RaptorDance.BAR_HEIGHT
     local f = CreateFrame("Button", "AutoDeclineInviteRaptor", UIParent)
-    f:SetSize(64, H + 34)
+    f:SetSize(60, H + 30)
     f:SetFrameStrata("MEDIUM")
     f:SetClampedToScreen(true)
     f:SetMovable(true)
-    pcall(f.EnableMouse, f, true)        -- 只用于拖动（Alt+右键），不拦其他点击
+    pcall(f.EnableMouse, f, true)
     pcall(f.RegisterForDrag, f, "RightButton")
     local saved = DB and DB.raptorPos
     if type(saved) == "table" then
-        f:SetPoint(saved.point or "CENTER", UIParent, saved.point or "CENTER",
-            saved.x or 0, saved.y or 0)
+        f:SetPoint(saved.point or "CENTER", UIParent, saved.point or "CENTER", saved.x or 0, saved.y or 0)
     elseif alertsFrame then
         f:SetPoint("BOTTOMRIGHT", alertsFrame, "BOTTOMLEFT", -14, 0)
     else
         f:SetPoint("CENTER", UIParent, "CENTER", -260, 0)
     end
-    -- Alt + 右键拖动（右键不按 Alt 不会动，避免误触），松开后记住位置
     f:SetScript("OnDragStart", function(self)
         if IsAltKeyDown and not IsAltKeyDown() then return end
         if InCombatLockdown and InCombatLockdown() then return end
@@ -3584,47 +3492,50 @@ function RaptorDance.Ensure()
     f:SetScript("OnDragStop", function(self)
         self:StopMovingOrSizing()
         local point, _, _, x, y = self:GetPoint()
-        if DB then
-            DB.raptorPos = { point = point or "CENTER", x = x or 0, y = y or 0 }
-        end
+        if DB then DB.raptorPos = { point = point or "CENTER", x = x or 0, y = y or 0 } end
     end)
 
-    -- 距离条底
-    local bg = f:CreateTexture(nil, "BACKGROUND")
-    bg:SetSize(18, H)
-    bg:SetPoint("TOPLEFT", f, "TOPLEFT", 22, -4)
-    bg:SetColorTexture(0.05, 0.05, 0.06, 0.9)
-    f.barBg = bg
+    -- 背景（照 CyberMW）
+    local background = f:CreateTexture(nil, "BACKGROUND")
+    background:SetAllPoints()
+    background:SetColorTexture(0.04, 0.05, 0.07, 0.80)
 
-    -- 三个区间（从上往下：黄 0~5 / 红 5~8 / 蓝 8~20）
-    -- 四边各留 1px 边框，色块画在 (1,1) 到 (17,H-1) 之内，边框才会粗细一致
-    local INNER = H - 2
-    local function zoneTop(topOff, height, r, g, b)
-        local t = f:CreateTexture(nil, "ARTWORK")
-        t:SetColorTexture(r, g, b, 0.9)
-        t:SetPoint("TOPLEFT", bg, "TOPLEFT", 1, -(1 + topOff))
+    local bar = CreateFrame("Frame", nil, f)
+    bar:SetSize(16, H)
+    bar:SetPoint("TOPLEFT", f, "TOPLEFT", 6, -4)
+    f.bar = bar
+
+    local C = RaptorDance.COLORS
+    local function seg(top, height, color)
+        local t = bar:CreateTexture(nil, "ARTWORK")
+        t:SetPoint("TOP", bar, "TOP", 0, -top)
         t:SetSize(16, height)
+        t:SetColorTexture(color[1], color[2], color[3], 1)
         return t
     end
-    -- 红区占 40%，黄/蓝各 30%（按内部可用高度算）
-    local hNear = INNER * 0.30
-    local hMid = INNER * 0.40
-    local hFar = INNER - hNear - hMid
-    f.zoneNear = zoneTop(0, hNear, 0.95, 0.80, 0.20)                -- 黄：近战（顶部）
-    f.zoneMid = zoneTop(hNear, hMid, 0.90, 0.28, 0.28)             -- 红：5~8 码
-    f.zoneFar = zoneTop(hNear + hMid, hFar, 0.30, 0.60, 1.00)      -- 蓝：远程（底部）
+    local yellowH = H / 3
+    local redH = H / 5
+    local blueH = H * 2 / 15
+    f.segYellow = seg(0, yellowH, C.melee)
+    f.segRed = seg(yellowH, redH, C.dead)
+    f.segBlue = seg(yellowH + redH, blueH, C.near)
+    f.segGreen = seg(yellowH + redH + blueH, H / 3, C.ranged)
 
-    -- 游标
-    local marker = f:CreateTexture(nil, "OVERLAY")
+    local shadow = bar:CreateTexture(nil, "OVERLAY", nil, 0)
+    shadow:SetColorTexture(0.02, 0.03, 0.04, 0.80)
+    shadow:SetSize(24, 4)
+    f.markerShadow = shadow
+
+    local marker = bar:CreateTexture(nil, "OVERLAY", nil, 1)
     marker:SetColorTexture(1, 1, 1, 1)
     marker:SetSize(22, 2)
+    marker:Hide()
     f.marker = marker
 
-    -- 平砍进度条（在距离条右边，留 10px 间距）
-    -- 边框：外框 10px 宽、25% 透明；背景：内缩 1px、15% 透明
+    -- 平砍进度条（右侧）
     local swingBorder = f:CreateTexture(nil, "BACKGROUND", nil, 0)
     swingBorder:SetSize(5, H)
-    swingBorder:SetPoint("TOPLEFT", bg, "TOPRIGHT", 10, 0)
+    swingBorder:SetPoint("TOPLEFT", bar, "TOPRIGHT", 10, 0)
     swingBorder:SetColorTexture(0.05, 0.05, 0.06, 0.25)
     local swingBg = f:CreateTexture(nil, "BACKGROUND", nil, 1)
     swingBg:SetSize(3, H - 2)
@@ -3641,12 +3552,21 @@ function RaptorDance.Ensure()
     hint:SetText("")
     f.hintText = hint
 
-    -- 每帧都跑：游标平滑需要连续的帧；贵查询在 Update 内部自己限流
     f.acc = 0
     f:SetScript("OnUpdate", function(self, elapsed)
+        -- CyberMW 的像素缓动：游标每帧向目标像素逼近
+        if RaptorDance.targetPixel and RaptorDance.currentPixel then
+            RaptorDance.currentPixel = RaptorDance.currentPixel
+                + (RaptorDance.targetPixel - RaptorDance.currentPixel) * math.min(1, elapsed * 18)
+            if math.abs(RaptorDance.targetPixel - RaptorDance.currentPixel) < 0.05 then
+                RaptorDance.currentPixel = RaptorDance.targetPixel
+            end
+            RaptorDance.PlaceMarker(RaptorDance.currentPixel)
+        end
         self.acc = self.acc + elapsed
-        RaptorDance.elapsed = elapsed
-        local ok, err = pcall(RaptorDance.Update)
+        if self.acc < 0.05 then return end
+        self.acc = 0
+        local ok, err = pcall(RaptorDance.Refresh)
         if not ok then
             err = tostring(err)
             if RaptorDance.lastErr ~= err then
@@ -3656,148 +3576,52 @@ function RaptorDance.Ensure()
         end
     end)
 
-    -- 关键：CreateFrame 出来的框体默认是隐藏的，而 OnUpdate 只在可见时执行。
-    -- 所以这里先 Show 出来（内容用 alpha 控制显隐），否则更新循环永远不跑。
     f:Show()
     f:SetAlpha(0)
-
     RaptorDance.frame = f
     return f
 end
 
-function RaptorDance.Update()
+function RaptorDance.Refresh()
     local f = RaptorDance.frame
-    if not f then
-        if RaptorDance.lastNote ~= "noframe" then
-            RaptorDance.lastNote = "noframe"
-            pcall(AlertDiag.Record, "RAPTOR", "frame=nil（未创建）")
-        end
-        return
-    end
+    if not f then return end
     if not RaptorDance.TargetOK() then
         if f:GetAlpha() ~= 0 then f:SetAlpha(0) end
-        local why = "noTarget"
-        local _, cls = UnitClass("player")
-        local e = Safe.Check("UnitExists", "target")
-        local a = Safe.Check("UnitCanAttack", "player", "target")
-        local d = Safe.Check("UnitIsDead", "target")
-        if cls ~= "HUNTER" then why = "notHunter"
-        elseif not (DB and DB.raptor) then why = "settingOff"
-        elseif not RaptorDance.TalentOK() then why = "noTalent"
-        elseif Safe.Check("UnitAffectingCombat", "player") ~= true then why = "notInCombat"
-        elseif e == false then why = "noTarget"
-        elseif a == false then why = "notAttackable"
-        elseif d == true then why = "deadTarget" end
-        if RaptorDance.lastNote ~= why then
-            RaptorDance.lastNote = why
-            pcall(AlertDiag.Record, "RAPTOR", string.format(
-                "hidden why=%s exists=%s attack=%s dead=%s", why,
-                tostring(e), tostring(a), tostring(d)))
-        end
         return
-    end
-    if RaptorDance.lastNote ~= "shown" then
-        RaptorDance.lastNote = "shown"
-        pcall(AlertDiag.Record, "RAPTOR", string.format(
-            "shown dist=%s world=%s udsChecked=%s map=%s cid3=%s bracket=%s/%s",
-            tostring(RaptorDance.Distance()),
-            tostring(RaptorDance.WorldDistance()),
-            tostring(type(UnitDistanceSquared) == "function" and select(3, pcall(UnitDistanceSquared, "target")) or "noAPI"),
-            tostring(RaptorDance.MapDistance()),
-            tostring(type(CheckInteractDistance) == "function" and select(2, pcall(CheckInteractDistance, "target", 3)) or "noAPI"),
-            tostring(select(1, RaptorDance.Bracket())),
-            tostring(select(2, RaptorDance.Bracket()))))
     end
     if f:GetAlpha() ~= 1 then f:SetAlpha(1) end
 
-    local H = 200
     local now = GetTime()
+    local H = RaptorDance.BAR_HEIGHT
 
-    -- 距离游标：先算出目标位置，再做平滑（数值本身可能是整码跳动，但视觉要连续）
-    local dist = RaptorDance.CachedDistance()
-    local zone = nil
-    local targetY = nil
-    if dist then
-        -- 游标按 0.1 码为单位移动
-        zone = (dist <= RaptorDance.NEAR) and "near"
-            or ((dist <= RaptorDance.MID) and "mid" or "far")
-        targetY = RaptorDance.ZoneMarkY(zone, H, now)
+    -- 照 CyberMW 的 Poll：测量 → 移动/速度 → UpdateDistanceDisplay
+    local state, lo, hi = RaptorDance.ReadRangeMeasurement()
+    local moving = RaptorDance.ReadPlayerMoving()
+    local speed = 0
+    if moving == true and type(GetUnitSpeed) == "function" then
+        local ok, v = pcall(GetUnitSpeed, "player")
+        if ok and not RaptorDance.IsSecret(v) and type(v) == "number" and v > 0 then speed = v end
+    end
+    if speed <= 0 and moving == true then speed = RaptorDance.RUN_SPEED end
+    RaptorDance.UpdateDisplay(lo, hi, now, moving == true, speed)
 
-    else
-        -- 拿不到数值距离：先用物品/互动测距拿区间（CyberMW 同款）
-        local lo, hi = RaptorDance.CachedBracket()
-        if lo and hi then
-            -- 连续估测值（移动时按速度推进，0.1 码步进）
-            local est = RaptorDance.Estimate(now, lo, hi) or ((lo + hi) / 2)
-            est = math.floor(est * 10 + 0.5) / 10
-            zone = (est <= RaptorDance.NEAR) and "near" or ((est <= RaptorDance.MID) and "mid" or "far")
-            targetY = RaptorDance.ZoneMarkY(zone, H, now)
-        else
-            -- 最后兜底：技能射程分区，游标摆区中间
-            zone = RaptorDance.RangeZone()
-            targetY = RaptorDance.ZoneMarkY(zone, H, now)
-        end
+    if RaptorDance.targetPixel and f.marker and not f.marker:IsShown() then
+        f.marker:Show()
     end
 
-    -- 游标像素缓动（完全照 CyberMW：current += (target-current) * min(1, elapsed*18)）
-    if targetY then
-        local cur = RaptorDance.markY
-        if cur == nil then cur = targetY end
-        local dtE = RaptorDance.elapsed or 0.016
-        cur = cur + (targetY - cur) * math.min(1, dtE * 18)
-        if math.abs(targetY - cur) < 0.05 then cur = targetY end
-        RaptorDance.markY = cur
-        f.marker:ClearAllPoints()
-        f.marker:SetPoint("TOPLEFT", f.barBg, "TOPLEFT", -2, -cur)
-    else
-        RaptorDance.markAt = now
-    end
-
-    -- 运行快照：每 2 秒一条，看条到底画没画出来、数值对不对
-    if not RaptorDance.snapAt or (now - RaptorDance.snapAt) > 2 then
-        RaptorDance.snapAt = now
-        pcall(AlertDiag.Record, "RAPTOR", string.format(
-            "snap alpha=%s text=%s markY=%s fill=%s dur=%s bracket=%s/%s pos=%s,%s spd=%s moving=%s est=%s",
-            tostring(f:GetAlpha()),
-            tostring(RaptorDance.markY),
-            tostring(f.swingFill and f.swingFill:GetHeight()),
-            tostring(RaptorDance.swingDur),
-            tostring(RaptorDance.lastLo), tostring(RaptorDance.lastHi),
-            tostring(RaptorDance.px), tostring(RaptorDance.py),
-            tostring((select(2, RaptorDance.MoveInfo()))),
-            tostring((select(1, RaptorDance.MoveInfo()))),
-            tostring(RaptorDance.est)))
-    end
-
-    -- 取证：第一次拿到目标时把各接口的原始值记下来（作者读存档定位）
-    if not RaptorDance.diagDone then
-        RaptorDance.diagDone = true
-        pcall(AlertDiag.Record, "RAPTOR", string.format(
-            "diag dist=%s zone=%s uds=%s map=%s cid2=%s cid3=%s melee=%s ranged=%s",
-            tostring(dist), tostring(zone),
-            tostring(type(UnitDistanceSquared) == "function" and select(3, pcall(UnitDistanceSquared, "target")) or "noAPI"),
-            tostring(RaptorDance.MapDistance()),
-            tostring(type(CheckInteractDistance) == "function" and select(2, pcall(CheckInteractDistance, "target", 2)) or "noAPI"),
-            tostring(type(CheckInteractDistance) == "function" and select(2, pcall(CheckInteractDistance, "target", 3)) or "noAPI"),
-            tostring(type(IsSpellInRange) == "function" and select(2, pcall(IsSpellInRange, "猛禽一击", "target")) or "noAPI"),
-            tostring(type(IsSpellInRange) == "function" and select(2, pcall(IsSpellInRange, "自动射击", "target")) or "noAPI")))
-    end
-
-    -- 平砍进度：来自原生 PLAYER_SWING（本服没有 SWING_DAMAGE，只能用这个）
+    -- 平砍进度
     local dur = tonumber(RaptorDance.swingDur)
     local start = tonumber(RaptorDance.lastSwing) or 0
     local since = start > 0 and (now - start) or 999
     if dur and dur > 0.1 and since >= 0 and since <= dur then
-        local p = since / dur
-        f.swingFill:SetSize(3, math.max(0, p * (H - 2)))
+        f.swingFill:SetSize(3, math.max(0, (since / dur) * (H - 2)))
     else
-        -- 没有正在进行的挥砍：留空
         f.swingFill:SetSize(3, 0)
     end
 
-    -- 平砍刚挥完且在近战范围 → 提示后退（猛禽舞：砍完就退出去打远程）
+    -- 平砍挥完且在近战范围 → 提示后退
     local landedAt = RaptorDance.swingLandAt or 0
-    if dist and dist <= RaptorDance.NEAR and landedAt > 0 and (now - landedAt) < 1.2 then
+    if RaptorDance.estimate and RaptorDance.estimate <= 5 and landedAt > 0 and (now - landedAt) < 1.2 then
         f.hintText:SetText("后退！")
         f.hintText:SetTextColor(1, 0.85, 0.2)
     else
@@ -4403,13 +4227,14 @@ local function ActionBar3Bounds()
     return nil, nil
 end
 
-local lastRepUpdate = 0
-local repRetryCount = 0
+-- 这两个状态并进 boundsCache，省两个顶层 local（主 chunk 上限 200）
+boundsCache.lastUpdate = 0
+boundsCache.retry = 0
 local function UpdateRepBar(force)
     if not force then
         local now = GetTime()
-        if now - lastRepUpdate < 0.3 then return end
-        lastRepUpdate = now
+        if now - (boundsCache.lastUpdate or 0) < 0.3 then return end
+        boundsCache.lastUpdate = now
     end
     if not (DB and DB.repBar) then
         if repBar then repBar:Hide() end
@@ -4449,7 +4274,7 @@ local function UpdateRepBar(force)
         end
 
         if locked then
-            repRetryCount = 0
+            boundsCache.retry = 0
             repBar.adiWaitAnchor = false
             -- 记录锚点按钮名 + 绝对位置/长度，下次登录零扫描恢复
             if DB then
@@ -4488,7 +4313,7 @@ local function UpdateRepBar(force)
             --    绝不跳头像框 —— 缓存里的位置就是“默认位置”，只是还没法锚到按钮
             -- 还没锚到动作条：先隐藏（避免“先出现在旧位置再跳”），重试到锚上再显示
             repBar.adiWaitAnchor = true
-            if repRetryCount > 40 then
+            if (boundsCache.retry or 0) > 40 then
                 local hasCoords = type(fixed) == "table" and fixed.x and fixed.y and fixed.w
                 if hasCoords then
                     repBar:ClearAllPoints()
@@ -4499,8 +4324,8 @@ local function UpdateRepBar(force)
             else
                 repBar:Hide()
             end
-            repRetryCount = repRetryCount + 1
-            if repRetryCount <= 40 and type(C_Timer) == "table" and type(C_Timer.After) == "function" then
+            boundsCache.retry = (boundsCache.retry or 0) + 1
+            if boundsCache.retry <= 40 and type(C_Timer) == "table" and type(C_Timer.After) == "function" then
                 C_Timer.After(0.5, function()
                     if DB and DB.repBar then pcall(UpdateRepBar, true) end
                 end)
@@ -6255,10 +6080,14 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2)
     if event == "ADDON_LOADED" then
         if arg1 ~= ADDON_NAME then return end
         EnsureDB()
+        pcall(AlertDiag.Record, "BOOT", "ADDON_LOADED v" .. tostring(ADDON_VERSION))
         -- /reload 与登录都会走到这里：清空“已通报物品”记录
         announcedItems = {}
         -- 先建小地图按钮，再建设置窗口：万一界面代码出错也不会把图标一起弄没
-        pcall(CreateMinimapButton)
+        local okMinimap, errMinimap = pcall(CreateMinimapButton)
+        if not okMinimap then
+            pcall(AlertDiag.Record, "BOOT", "minimap err=" .. tostring(errMinimap))
+        end
         local okMenu, errMenu = pcall(BuildMenu)
         if not okMenu then
             menuBuildError = tostring(errMenu)
@@ -6279,6 +6108,7 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2)
             playSeedPending = true
             pcall(RequestTimePlayed)
         end
+        pcall(AlertDiag.Record, "BOOT", "PLAYER_LOGIN v" .. tostring(ADDON_VERSION))
         InstallPopupHook()
         InstallUnitMenuHook()
         pcall(EnsureAlertButtons)
@@ -6940,7 +6770,7 @@ SlashCmdList["AUTODECLINEINVITE"] = function(msg)
             tostring(repBar and repBar:IsShown()),
             tostring(repBar and repBar.anchorFrame and repBar.anchorFrame.GetName and repBar.anchorFrame:GetName() or "无"),
             math.floor((repBar and repBar:GetWidth()) or 0),
-            repRetryCount or 0,
+            boundsCache.retry or 0,
             tostring((function()
                 local l, r = ActionBar3Bounds()
                 return (l and "找到" or "未找到") .. (r and "" or "")

@@ -1,4 +1,4 @@
-# 球门插件（AutoDeclineInvite）
+﻿# 球门插件（AutoDeclineInvite）
 
 魔兽世界私服 `_forever_` 用的综合助手插件，单文件 Lua 实现。
 
@@ -62,3 +62,25 @@
 | `/adi loothist` | 查看拾取历史 |
 | `/adi why` | 查看追踪/提醒判断原因 |
 | `/adi kills` | 查看击杀统计 |
+
+## 开发须知（重要）
+
+这个插件是**单文件 Lua**，主 chunk 最多 **200 个顶层 local**。超限会导致：
+
+```
+AutoDeclineInvite.lua:XXXX: main function has more than 200 local variables
+```
+
+**整个插件编译失败 → 游戏里插件完全消失（图标/设置/功能全没）**，而且语法检查发现不了。
+
+所以每次修改后必须跑检查：
+
+```bash
+npm install          # 首次：安装 luaparse + fengari
+node tools/check.mjs # 语法 + 顶层 local 计数 + 真实 Lua 编译
+node tools/deploy.mjs# 检查通过后：同步到游戏目录并打包 zip
+```
+
+仓库已配置 `pre-commit` 钩子，提交前会自动跑 `tools/check.mjs`，超限直接拒绝提交。
+
+新增功能时优先把状态挂到已有表上（如 `Tracking.*`、`AlertDiag.*`、`RaptorDance.*`），不要新增顶层 `local`。

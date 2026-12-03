@@ -1,0 +1,10 @@
+﻿{
+  "name": "autodeclineinvite-tools",
+  "private": true,
+  "type": "module",
+  "description": "球门插件开发检查脚本（语法 / local 上限 / 真实 Lua 编译）",
+  "devDependencies": {
+    "fengari": "^0.1.4",
+    "luaparse": "^0.3.1"
+  }
+}

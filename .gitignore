@@ -1,15 +1,20 @@
-# 开发临时目录 / 打包产物
+# ???????
+node_modules/
+.npm-cache/
+package-lock.json
+
+# ?????? / ????
 _fix*/
 _luacheck/
 *.zip
 *.bak
-*.mjs
+*.mjs.bak
 
-# 编辑器
+# ???
 .vscode/
 .idea/
 
-# 系统
+# ??
 Thumbs.db
 desktop.ini
 .DS_Store
