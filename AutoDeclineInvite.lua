@@ -10,7 +10,7 @@ local PREFIX = "|cff33ff99[球门插件]|r "
 local ICON_TEXTURE = "Interface\\AddOns\\AutoDeclineInvite\\Media\\icon.tga"
 -- 系统金圈的圆心比按钮中心略偏右下，这两像素用来把图标挪到圈中间
 local ICON_OFFSET_X, ICON_OFFSET_Y = 1, -2
-local ADDON_VERSION = "1.121.2"
+local ADDON_VERSION = "1.121.5"
 
 -- 兼容层：这个客户端可能没有全局 GetItemInfo / IsInGuild
 local function GetItemInfoSafe(...)
@@ -207,6 +207,9 @@ local function EnsureDB()
         DB.cyberMWAuto = true
         DB.cyberMWDefaultsV = 1
     end
+
+    -- 猛禽舞：默认只在战斗中显示（老存档补一次）
+    if DB.raptorCombatOnly == nil then DB.raptorCombatOnly = true end
 
     -- 职业辅助：所有职业提醒默认打勾（只迁移一次）
     if DB.classDefaultsV ~= 1 then
@@ -452,6 +455,19 @@ local function RefreshMenu()
     end
     if menu.raptorCheck then
         menu.raptorCheck:SetChecked(DB.raptor and true or false)
+    end
+    if menu.raptorCombatCheck then
+        local parentOn = DB.raptor and true or false
+        menu.raptorCombatCheck:SetChecked(DB.raptorCombatOnly ~= false)
+        menu.raptorCombatCheck:SetEnabled(parentOn)
+        if menu.raptorCombatCheck.label then
+            -- 这里在 UI_TEXT/UI_MUTED 定义之前，只能用字面颜色
+            if parentOn then
+                menu.raptorCombatCheck.label:SetTextColor(0.86, 0.88, 0.91)
+            else
+                menu.raptorCombatCheck.label:SetTextColor(0.55, 0.58, 0.62)
+            end
+        end
     end
     if menu.gatherCheck then
         menu.gatherCheck:SetChecked(DB.gatherAlert and true or false)
@@ -3441,7 +3457,9 @@ function RaptorDance.TargetOK()
     local _, cls = UnitClass("player")
     if cls ~= "HUNTER" then return false end
     if not RaptorDance.TalentOK() then return false end
-    if Safe.Check("UnitAffectingCombat", "player") ~= true then return false end
+    if DB.raptorCombatOnly ~= false and Safe.Check("UnitAffectingCombat", "player") ~= true then
+        return false
+    end
     if Safe.Check("UnitExists", "target") == false then return false end
     if Safe.Check("UnitCanAttack", "player", "target") == false then return false end
     if Safe.Check("UnitIsDead", "target") == true then return false end
@@ -3494,11 +3512,6 @@ function RaptorDance.Ensure()
         local point, _, _, x, y = self:GetPoint()
         if DB then DB.raptorPos = { point = point or "CENTER", x = x or 0, y = y or 0 } end
     end)
-
-    -- 背景（照 CyberMW）
-    local background = f:CreateTexture(nil, "BACKGROUND")
-    background:SetAllPoints()
-    background:SetColorTexture(0.04, 0.05, 0.07, 0.80)
 
     local bar = CreateFrame("Frame", nil, f)
     bar:SetSize(16, H)
@@ -5500,19 +5513,25 @@ BuildMenu = function()
                 DB.raptor = self:GetChecked() and true or false
                 if DB.raptor then
                     pcall(RaptorDance.Ensure)
-                elseif RaptorDance.frame then
-                    RaptorDance.frame:Hide()
                 end
+                pcall(RefreshMenu)   -- 同步子选项的可用状态
             end)
             f.raptorCheck = raptorCheck
             raptorCheck:SetChecked(DB.raptor and true or false)
-            local ammoCheck = MakeCheck(content4, "自动补充弹药（打开商人时）", cy - 170, function(self)
+
+            local raptorCombatCheck = MakeCheck(content4, "只在战斗中显示", cy - 168, function(self)
+                DB.raptorCombatOnly = self:GetChecked() and true or false
+            end)
+            raptorCombatCheck:SetPoint("TOPLEFT", content4, "TOPLEFT", 34, cy - 168)
+            raptorCombatCheck:SetChecked(DB.raptorCombatOnly ~= false)
+            f.raptorCombatCheck = raptorCombatCheck
+            local ammoCheck = MakeCheck(content4, "自动补充弹药（打开商人时）", cy - 200, function(self)
                 DB.ammoAuto = self:GetChecked() and true or false
             end)
             f.ammoCheck = ammoCheck
 
             local pickBtn = MakeButton(content4, "选择弹药", 110, 24)
-            pickBtn:SetPoint("TOPLEFT", content4, "TOPLEFT", 34, cy - 200)
+            pickBtn:SetPoint("TOPLEFT", content4, "TOPLEFT", 34, cy - 230)
             pickBtn:SetScript("OnClick", ShowAmmoPicker)
 
             local qtyLabel = content4:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
@@ -5540,7 +5559,7 @@ BuildMenu = function()
 
             local ammoIcon = content4:CreateTexture(nil, "ARTWORK")
             ammoIcon:SetSize(16, 16)
-            ammoIcon:SetPoint("TOPLEFT", content4, "TOPLEFT", 34, cy - 230)
+            ammoIcon:SetPoint("TOPLEFT", content4, "TOPLEFT", 34, cy - 260)
 
             local ammoText = content4:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
             ammoText:SetPoint("LEFT", ammoIcon, "RIGHT", 6, 0)
@@ -5565,7 +5584,7 @@ BuildMenu = function()
             f.UpdateAmmoDisplay = UpdateAmmoDisplay
             UpdateAmmoDisplay()
 
-            cy = cy - 254
+            cy = cy - 284
         elseif classFile == "MAGE" then
             local mageCheck = MakeCheck(content4, "自动购买传送符文 / 传送门符文 / 魔粉（打开商人时）", cy - 20, function(self)
                 DB.mageAuto = self:GetChecked() and true or false
