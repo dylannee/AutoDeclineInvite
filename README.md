@@ -1,86 +1,90 @@
-﻿# 球门插件（AutoDeclineInvite）
+# AutoDeclineInvite (Ball Gate Addon)
 
-魔兽世界私服 `_forever_` 用的综合助手插件，单文件 Lua 实现。
+An all-in-one quality-of-life addon for the `_forever_` private server, written as a single Lua file.
 
-- 插件名：`AutoDeclineInvite`
-- 版本：见 `AutoDeclineInvite.toc`
-- 适配客户端：Interface `16001`（WoW Forever）
-- 作者：eddy
+- Addon name: `AutoDeclineInvite`
+- Version: see `AutoDeclineInvite.toc`
+- Client: Interface `16001` (WoW Forever)
+- Author: eddy
 
-## 功能
+## Features
 
-### 组队与邀请
-- 自动拒绝组队邀请（可配自动接受战网好友 / 公会成员）
-- 收到邀请时记录日志（谁邀的、什么职业、在哪张图），可查询明细
-- 密语关键词自动邀请（默认 `123`）
+### Grouping & invites
+- Automatically declines party invites (can auto-accept Battle.net friends / guild members)
+- Logs every invite (who, class, zone) with a browsable history
+- Whisper-keyword auto invite (default `123`)
 
-### 通报
-- 升级通报：本级用时、击杀数、金币收益
-- 副本蓝装通报：`【球门通报】副本名 掉落装备名`
-- 拾取记录与物品价值估算
+### Announcements
+- Level-up announcement: time for the level, kill count, gold earned
+- Dungeon rare-loot announcement: `【球门通报】<instance> 掉落<item>`
+- Loot history and item value estimation
 
-### 职业辅助
-- 猎人：
-  - 强击光环缺失提醒
-  - 宠物缺失提醒
-  - 守护提醒（野兽 / 雄鹰 / 猎豹，按天赋自动选择）
-  - 追踪提示（按目标生物类型提示该切换哪种追踪）
-  - 猛禽舞监测：0~10 码距离条（黄=近战 / 红=5~8 码空隙 / 蓝=远程）+ 近战平砍进度条 + 平砍后"后退"提示
-- 牧师：心灵之火 / 真言术：韧 / 神圣之灵 缺失提醒
-- 提醒图标：只在需要时显示，就绪时隐藏；位置固定；支持 Alt+右键拖动
+### Class helpers
+- Hunter:
+  - Trueshot Aura missing reminder
+  - Missing pet reminder
+  - Aspect reminder (Beast / Hawk / Cheetah, picked from your talents)
+  - Tracking suggestion based on the target's creature type
+  - Raptor-dance monitor: 0–10 yard range bar (yellow = melee / red = 5–8 yd dead zone / blue = ranged), melee swing bar, and a "back off" hint after each swing
+- Priest: Inner Fire / Power Word: Fortitude / Divine Spirit missing reminders
+- Alert icons: shown only when needed, hidden when the buff is present, fixed positions, Alt+right-click to drag
 
-### 其他
-- 声望经验条
-- 自动补充弹药 / 法师施法材料 / 骑士印记
-- 采集节点提醒（矿、草、鱼点）
-- 小地图图标（左键开关、右键设置）
+### Misc
+- Reputation / XP bar
+- Auto restock ammo, mage reagents and paladin symbols
+- Gathering node alerts (herbs, ore, fishing pools)
+- Minimap button (left click = toggle, right click = settings)
 
-## 安装
+## Installation
 
-1. 把整个 `AutoDeclineInvite` 文件夹放到：
+1. Copy the whole `AutoDeclineInvite` folder into:
    `World of Warcraft\_forever_\Interface\AddOns\AutoDeclineInvite\`
-2. 重启游戏或 `/reload`
-3. 右键小地图图标打开设置
+2. Restart the game or `/reload`
+3. Right-click the minimap icon to open settings
 
-## 文件说明
+## Files
 
-| 文件 | 说明 |
+| File | Description |
 |---|---|
-| `AutoDeclineInvite.lua` | 插件主文件（全部功能） |
-| `AutoDeclineInvite.toc` | 插件清单 |
-| `GatherNodes.lua` | 采集节点数据 |
-| `Media/icon.tga` | 小地图图标 |
-| `默认值说明.md` | 各设置项默认值与含义 |
+| `AutoDeclineInvite.lua` | Main addon file (all features) |
+| `AutoDeclineInvite.toc` | Addon manifest |
+| `GatherNodes.lua` | Gathering node data |
+| `Media/icon.tga` | Minimap icon |
+| `默认值说明.md` | Default values for every setting (Chinese) |
 
-## 常用命令
+## Slash commands
 
-| 命令 | 说明 |
+| Command | Description |
 |---|---|
-| `/adi` | 打开/关闭插件 |
-| `/adi bufs` | 查看当前 BUFF 检测状态 |
-| `/adi alertstate` | 查看提醒状态 |
-| `/adi loothist` | 查看拾取历史 |
-| `/adi why` | 查看追踪/提醒判断原因 |
-| `/adi kills` | 查看击杀统计 |
+| `/adi` | Toggle the addon |
+| `/adi bufs` | Show current buff detection state |
+| `/adi alertstate` | Show alert state |
+| `/adi loothist` | Show loot history |
+| `/adi why` | Explain tracking / alert decisions |
+| `/adi kills` | Show kill statistics |
 
-## 开发须知（重要）
+## Development notes (important)
 
-这个插件是**单文件 Lua**，主 chunk 最多 **200 个顶层 local**。超限会导致：
+This addon is a **single Lua file**, and the main chunk is limited to **200 top-level locals**. Exceeding it makes the whole file fail to compile:
 
 ```
 AutoDeclineInvite.lua:XXXX: main function has more than 200 local variables
 ```
 
-**整个插件编译失败 → 游戏里插件完全消失（图标/设置/功能全没）**，而且语法检查发现不了。
+When that happens the addon **completely disappears in game** (no minimap icon, no settings, no features), and a plain syntax check will not catch it.
 
-所以每次修改后必须跑检查：
+Always run the checks after any change:
 
 ```bash
-npm install          # 首次：安装 luaparse + fengari
-node tools/check.mjs # 语法 + 顶层 local 计数 + 真实 Lua 编译
-node tools/deploy.mjs# 检查通过后：同步到游戏目录并打包 zip
+npm install           # first time: installs luaparse + fengari
+node tools/check.mjs  # syntax + top-level local count + real Lua compile
+node tools/deploy.mjs # if the check passes: copy to the game folder and build the zip
 ```
 
-仓库已配置 `pre-commit` 钩子，提交前会自动跑 `tools/check.mjs`，超限直接拒绝提交。
+A `pre-commit` hook runs `tools/check.mjs` and rejects commits that exceed the limit.
 
-新增功能时优先把状态挂到已有表上（如 `Tracking.*`、`AlertDiag.*`、`RaptorDance.*`），不要新增顶层 `local`。
+When adding features, attach state to existing tables (`Tracking.*`, `AlertDiag.*`, `RaptorDance.*`, …) instead of declaring new top-level `local`s.
+
+## Credits
+
+The range-bar measurement and estimation logic (`C_Item.IsItemInRange` / `C_Spell.IsSpellInRange` / `CheckInteractDistance` + position fitting + pixel easing) is ported from **CyberMW** by its author.
