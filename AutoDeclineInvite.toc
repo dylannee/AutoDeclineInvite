@@ -1,0 +1,13 @@
+## Interface: 16001
+## Title: |cff33ff99球门插件|r
+## Title-zhCN: |cff33ff99球门插件|r
+## Notes: 自动拒绝/自动进组、升级与拾取通报、BUFF 分配、采集提醒。
+## Notes-zhCN: 自动拒绝/自动进组、升级与拾取通报、BUFF 分配、采集提醒。
+## Author: eddy
+## Version: 1.120.5
+## SavedVariables: AutoDeclineInviteDB
+## IconTexture: Interface\\AddOns\\AutoDeclineInvite\\Media\\icon.tga
+## X-Category: Group
+
+GatherNodes.lua
+AutoDeclineInvite.lua
