@@ -1,4 +1,4 @@
-// 一键部署：先检查（语法 + local 上限 + 真实编译），通过后再复制到游戏目录并打 zip
+﻿// 一键部署：先检查（语法 + local 上限 + 真实编译），通过后再复制到游戏目录并打 zip
 // 用法：node tools/deploy.mjs
 import fs from 'node:fs';
 import os from 'node:os';
@@ -40,4 +40,12 @@ execFileSync('powershell', ['-NoProfile', '-Command',
     `Compress-Archive -Path '${pkg}' -DestinationPath '${ZIP}' -CompressionLevel Optimal`], { stdio: 'inherit' });
 fs.rmSync(stage, { recursive: true, force: true });
 console.log('zip: ' + fs.statSync(ZIP).size + ' 字节（只含插件本体）');
+
+// 4) 同时放一份到仓库 dist/，随每次提交一起上传
+const distDir = path.join(ROOT, 'dist');
+fs.mkdirSync(distDir, { recursive: true });
+const distZip = path.join(distDir, 'AutoDeclineInvite.zip');
+fs.copyFileSync(ZIP, distZip);
+console.log('已更新仓库内安装包: dist/AutoDeclineInvite.zip（' + fs.statSync(distZip).size + ' 字节）');
 console.log('✔ 部署完成');
+
